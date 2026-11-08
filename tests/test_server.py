@@ -298,6 +298,19 @@ def main():
         check("search HTML 200", s == 200 and "result" in b, str(s))
         s, b, ct, cc = get_html("/graph")
         check("graph SVG 200", s == 200 and "<svg" in b, str(s))
+        # v0.4.11 (Simo's phone screenshot + report: graph cut off on mobile,
+        # labels illegible/mismatched, legend hiding nodes, clipped placeholder):
+        # mobile contract must be present in the served page — thumb-sized buttons
+        # and touch vocabulary on coarse pointers, tall portrait box + client
+        # re-frame, labels pinned to body font at every zoom, flowing legend,
+        # placeholder no longer carries the keyboard hint.
+        check("graph carries the v0.4.11 mobile contract",
+              "@media(pointer:coarse){.gnav button{" in b and "pinch = zoom" in b
+              and 'class="hint-t"' in b and "72dvh" in b and "max-aspect-ratio" in b
+              and "PF*unit()" in b and "bboxOf" in b,
+              b[:150])
+        check("search hint moved from placeholder to title (no clipping on phones)",
+              'placeholder="search…"' in b and 'title="press / to focus"' in b)
         s, b, ct, cc = get_html("/lint")
         check("lint HTML 200", s == 200 and "lint" in b, str(s))
         s, b, ct, cc = get_html("/index")

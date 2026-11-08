@@ -328,6 +328,17 @@ i.sw{display:inline-block;width:9px;height:9px;border-radius:50%;margin:0 4px 0 
 .pagewrap{display:grid;grid-template-columns:minmax(0,66ch) min(26rem,34vw);gap:2rem;align-items:start}.pagewrap .prose{min-width:0}main:has(> .pagewrap){max-width:min(96vw,78rem)}.pagerail{position:sticky;top:1rem}.pagerail .side{border-top:none;padding-top:0;margin-top:0}.egowrap .gwrap{display:flex;flex-direction:column}.egowrap .glegend{order:3;position:static;opacity:1;background:transparent;border:none;padding:8px 2px 0;pointer-events:auto}.pagerail .egowrap #gsvg{width:100%;height:auto;max-height:70vh}@media(max-width:61.25em){.pagewrap{grid-template-columns:1fr}.pagerail{position:static}}.gnav{position:absolute;top:10px;right:10px;z-index:5;display:flex;gap:6px;margin:0}.gwrap{position:relative}.glegend{position:absolute;top:10px;left:10px;z-index:5;background:rgba(13,17,23,.85);border:1px solid var(--line);border-radius:8px;padding:.4rem .75rem;font-size:.8rem;line-height:2;pointer-events:none}
 .gnav button{min-width:2.5rem;height:2.1rem;padding:0 .6rem;background:var(--chip);color:var(--fg);border:1px solid var(--line);border-radius:6px;font-size:1rem;line-height:1;cursor:pointer}
 .gnav button:hover{border-color:var(--acc);color:var(--acc)}a:focus-visible,button:focus-visible,input:focus-visible,summary:focus-visible{outline:2px solid var(--acc);outline-offset:2px;border-radius:3px}
+/* v0.4.11 mobile graph (Simo screenshot + report: graph cut off on mobile, labels
+   illegible, legend hiding the view): portrait phones get a TALL box (72dvh)
+   instead of a width-bound strip — JS re-frames the viewBox to the box aspect and
+   opens at readable zoom; the legend flows BELOW the canvas (same pattern as the
+   v0.4.8 embedded ego graphs); touch pointers get thumb-sized buttons; the hint
+   line switches to touch vocabulary. */
+@media(pointer:coarse){.gnav button{min-width:2.9rem;height:2.9rem;font-size:1.2rem}}
+.gwrap .hint-t{display:none}
+@media(pointer:coarse){.gwrap .hint-m{display:none}.gwrap .hint-t{display:inline}}
+@media(max-width:61.25em){.gwrap.full{display:flex;flex-direction:column}.gwrap.full .glegend{order:3;position:static;background:transparent;border:none;padding:8px 2px 0;pointer-events:auto}}
+@media(max-aspect-ratio:1/1) and (max-width:40em){main:has(> .gwrap.full){padding:10px 8px 18px}main:has(> .gwrap.full)>h1{font-size:1.3rem;margin:.3rem 0 .5rem}.gwrap.full #gsvg{width:100%;height:72dvh}}
 .edge{stroke:#58626d;stroke-width:1}.edge.broken{stroke:#f85149;stroke-dasharray:3 3}
 """
 
@@ -342,7 +353,7 @@ def shell(title: str, body: str, q: str = "") -> str:
 <title>{esc(title)} — wiki</title><style>{CSS}</style></head><body>
 <header><b><a href="/">wiki</a></b>
 <a href="/schema">schema</a><a href="/log">log</a><a href="/graph">graph</a><a href="/lint">lint</a><a href="/help">api</a>
-<form action="/search" method="get"><input id="sq" name="q" placeholder="search… (press /)" value="{esc(q)}" autofocus></form>
+<form action="/search" method="get"><input id="sq" name="q" placeholder="search…" title="press / to focus" value="{esc(q)}" autofocus></form>
 </header><main>{body}</main>{SHELL_JS}</body></html>"""
 
 
@@ -500,9 +511,14 @@ GRAPH_JS = """<script>
 (function(){
 var svg=document.getElementById("gsvg");if(!svg)return;
 var vb0=svg.getAttribute("viewBox").split(/[ ,]+/).map(Number),vb=vb0.slice();
+// v0.4.11 (Simo: "the label font size doesn't match the page font size"): labels
+// are sized in user units, so at fit-width they rendered ~2.5px on a phone. Keep
+// the rendered label size pinned to the page's body font at EVERY zoom level —
+// setvb() re-derives the SVG font from the live unit() after every viewBox change.
+var PF=parseFloat(getComputedStyle(document.body).fontSize)||16;
 var gs=[].slice.call(svg.querySelectorAll("g.node")),pos=[],drag=null,pts={},pd=0,moved=false;
 gs.forEach(function(g){var m=g.getAttribute("transform").match(/translate\\(([-\\d.]+),([-\\d.]+)\\)/);pos.push([+m[1],+m[2]]);});
-function setvb(){svg.setAttribute("viewBox",vb.map(function(v){return v.toFixed(1)}).join(" "));}
+function setvb(){svg.setAttribute("viewBox",vb.map(function(v){return v.toFixed(1)}).join(" "));svg.style.fontSize=(PF*unit()).toFixed(2)+"px";}
 function unit(){return vb[2]/svg.getBoundingClientRect().width;}
 function s2v(c){var r=svg.getBoundingClientRect();return[vb[0]+(c.clientX-r.left)*unit(),vb[1]+(c.clientY-r.top)*unit()];}
 function zoomAt(cx,cy,k){var nw=vb[2]*k,nh=vb[3]*k,min=vb0[2]/6,max=vb0[2]*1.5;
@@ -542,6 +558,23 @@ svg.addEventListener("pointermove",function(e){
 function up(e){delete pts[e.pointerId];pd=0;drag=null;}
 svg.addEventListener("pointerup",up);svg.addEventListener("pointercancel",up);
 svg.addEventListener("click",function(e){if(moved){e.preventDefault();e.stopPropagation();moved=false;}},true);
+
+// Sync label font once on load (desktop included): rendered labels = body font.
+setvb();
+// v0.4.11 (Simo, mobile screenshot: "graph cuts off... doesn't fill the whole
+// screen"): a phone-width full graph gets the tall CSS box (72dvh) — re-frame vb
+// to the BOX aspect (no letterbox), then open zoomed to at most 45% of the graph
+// width centred on the nodes, so dots are tappable and labels readable on first
+// look; the fit button still gives the whole-graph overview.
+function bboxOf(){var x0=1/0,y0=1/0,x1=-1/0,y1=-1/0;pos.forEach(function(p){x0=Math.min(x0,p[0]);y0=Math.min(y0,p[1]);x1=Math.max(x1,p[0]);y1=Math.max(y1,p[1]);});return[x0,y0,x1,y1];}
+if(svg.closest&&svg.closest(".gwrap.full")&&window.innerWidth<560){
+  var box=svg.getBoundingClientRect(),ar=box.height/(box.width||1);
+  var c=[vb[0]+vb[2]/2,vb[1]+vb[3]/2],w=Math.max(vb[2],vb[3]/ar);
+  vb=[c[0]-w/2,c[1]-w*ar/2,w,w*ar];
+  if(vb[2]>vb0[2]*0.45){var B=bboxOf();vb[2]=vb0[2]*0.45;vb[3]=vb[2]*ar;
+    vb[0]=(B[0]+B[2])/2-vb[2]/2;vb[1]=(B[1]+B[3])/2-vb[3]/2;}
+  setvb();
+}
 
 [].forEach.call(document.querySelectorAll(".gnav button"),function(b){
   b.addEventListener("click",function(){var a=b.getAttribute("data-a"),c=center();
@@ -1093,7 +1126,9 @@ def _graph_markup(g, center_path=None, wrap_class="gwrap"):
     rows += f'<span class="ll"></span>mutual <span class="muted">{mutual}</span>'
     if broken:
         rows += f'<br><span class="llb"></span>broken <span class="muted">{len(broken)}</span>'
-    rows += '<div class="muted" style="font-size:.7rem">scroll = zoom &middot; drag = pan &middot; F = fit</div>'
+    rows += ('<div class="muted" style="font-size:.7rem">'
+             '<span class="hint-m">scroll = zoom &middot; drag = pan &middot; F = fit</span>'
+             '<span class="hint-t">pinch = zoom &middot; drag = pan &middot; tap fit</span></div>')
     return (f'<div class="{wrap_class}">{GRAPH_NAV}'
             f'<div class="glegend">{rows}</div>{svg}</div>' + GRAPH_JS)
 
