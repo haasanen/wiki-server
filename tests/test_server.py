@@ -250,30 +250,31 @@ def main():
         s, b, ct, cc = get_html("/view?path=queries/q0.md")
         check("page view 200 + wikilinks resolved", s == 200 and 'href="/view?path=entities/alpha.md"' in b, b[:200])
 
-        # v0.4.6 (Simo: "when I open up one of the wiki pages, I want to see linked
-        # neighbours, in the same graph style and tooling ... from the page's
-        # perspective"): the page view embeds the ego neighbourhood, rendered by the
-        # very same _graph_markup as /graph — same nav/legend/JS — viewBox centred on
-        # the page's own node.
+        # v0.4.6 milestone (Simo: "when I open up one of the wiki pages, I want to
+        # see linked neighbours, in the same graph style and tooling as the whole
+        # graph, but from the page's perspective"); v0.5.0 (Simo: "Stop inlining!"):
+        # the server embeds a CONTAINER plus the shared engine link — the page's own
+        # path rides as data-ego, and the client derives the 1-hop neighbourhood
+        # from the /graph payload it fetches anyway. Same style and tooling, and
+        # zero inline code or data in page HTML.
         beg = b
-        check("page view embeds ego neighbourhood graph", '<svg id="gsvg"' in beg and 'class="egowrap"' in beg, beg[:120])
-        vme = re.search(r'<svg id="gsvg"[^>]*viewBox="(-?[\d.]+) (-?[\d.]+) ([\d.]+) ([\d.]+)"', beg)
-        vx, vy, vw, vh = (map(float, vme.groups()) if vme else (0, 0, 0, 0))
-        nbs = re.findall(r'<g class="node" data-i="\d+" transform="translate\(([-\d.]+),([-\d.]+)\)"><a href="/view\?path=([^"]+)"', beg)
-        egon = [n for n in nbs if n[2].startswith("queries/q0")]
-        check("ego graph shows the page + its neighbours", len(nbs) >= 3 and len(egon) == 1, str(nbs))
-        check("ego node sits dead-centre of its canvas", egon and abs(float(egon[0][0]) - (vx + vw / 2)) < 1 and abs(float(egon[0][1]) - (vy + vh / 2)) < 1, str(egon) + f" canvas=({vx + vw / 2:.0f},{vy + vh / 2:.0f})")
-        check("ego graph is dependency-free like /graph", "<script src" not in beg and 'class="glegend"' in beg and 'data-a="fit"' in beg)
+        check("page view embeds ego graph container",
+              'data-ego="queries/q0"' in beg and 'class="egowrap"' in beg, beg[:160])
+        check("page HTML carries no inline svg (container only)", "<svg" not in beg, beg[:120])
         s3, b3, _, _ = get_html("/view?path=queries/q0.md")
-        check("ego graph is deterministic", b3 == beg)
+        check("ego container is stable (same input, same output)", b3 == beg)
         s4, b4, _, _ = get_html("/view?path=index.md")
-        ftier = re.search(r'<svg id="gsvg" style="font-size:([\d.]+)px', beg)
-        check("small graphs render a bigger label tier than the full graph",
-              ftier is not None and float(ftier.group(1)) >= 13.0,
-              "ego svg lacks font-size style" if ftier is None else ftier.group(1))
-        check("index page (not a graph node) has no ego graph", '<svg id="gsvg"' not in b4, b4[:120])
+        check("non-node page still renders (container only; graph.js drops orphans)",
+              "data-ego=" in b4 and "<svg" not in b4 and "<h1>" in b4, b4[:120])
         s5, b5, _, _ = get_html("/graph")
-        check("/graph keeps the full-bleed wrapper", 'class="gwrap full"' in b5 and b5.count('<svg id="gsvg"') == 1)
+        check("/graph keeps the full-bleed container", 'class="gwrap full" data-graph' in b5)
+        check("chrome links the shared assets (immutable, version-hashed)",
+              '<link rel="stylesheet" href="/static/wiki.css?v=' in b5
+              and '<script defer src="/static/shell.js?v=' in b5
+              and '<script defer src="/static/graph.js?v=' in b5, b5[:200])
+        check("page HTML never inlines code or data (Simo 2026-11-08, no exceptions)",
+              "<style" not in b5 and re.search(r"<script(?![^>]*\bsrc=)", b5) is None
+              and "application/json" not in b5, b5[:120])
 
         # placement contract (Simo questioned top-of-page): the neighbourhood graph
         # sits BELOW the prose, inside the connections section, ahead of the
@@ -297,20 +298,28 @@ def main():
         s, b, ct, cc = get_html("/search?q=alpha")
         check("search HTML 200", s == 200 and "result" in b, str(s))
         s, b, ct, cc = get_html("/graph")
-        check("graph SVG 200", s == 200 and "<svg" in b, str(s))
-        # v0.4.11 (Simo's phone screenshot + report: graph cut off on mobile,
-        # labels illegible/mismatched, legend hiding nodes, clipped placeholder):
-        # mobile contract must be present in the served page — thumb-sized buttons
-        # and touch vocabulary on coarse pointers, tall portrait box + client
-        # re-frame, labels pinned to body font at every zoom, flowing legend,
-        # placeholder no longer carries the keyboard hint.
-        check("graph carries the v0.4.11 mobile contract",
-              "@media(pointer:coarse){.gnav button{" in b and "pinch = zoom" in b
-              and 'class="hint-t"' in b and "72dvh" in b and "max-aspect-ratio" in b
-              and "PF*unit()" in b and "bboxOf" in b,
-              b[:150])
+        check("graph page 200 with engine wired", s == 200 and 'data-graph' in b
+              and '<script defer src="/static/graph.js' in b, str(s))
+        # v0.4.11 mobile contract (Simo's phone screenshot + report: graph cut off,
+        # labels illegible/mismatched, legend hiding nodes): the tall portrait box
+        # + client re-frame, thumb-sized coarse-pointer buttons, touch hints and
+        # body-font labels now live in the SHARED assets instead of inlined per page.
+        s, b, h = get("/static/wiki.css")
+        check("wiki.css 200 immutable with the mobile contract intact",
+              s == 200 and "text/css" in h.get("Content-Type", "")
+              and "immutable" in h.get("Cache-Control", "")
+              and "72dvh" in b and "@media(pointer:coarse)" in b and "max-aspect-ratio" in b,
+              str((s, h.get("Content-Type"))))
+        s, b, h = get("/static/graph.js")
+        check("graph.js 200 immutable with layout engine + mobile re-frame + body-font labels",
+              s == 200 and "javascript" in h.get("Content-Type", "")
+              and "immutable" in h.get("Cache-Control", "")
+              and "innerWidth < 560" in b and "PF" in b and '"/graph"' in b
+              and "function layout" in b, str((s, h.get("Content-Type"))))
+        s, b, h = get("/static/%2e%2e%2fserver.py")
+        check("unknown/traversal static name 404s (allowlist)", s == 404, str(s))
         check("search hint moved from placeholder to title (no clipping on phones)",
-              'placeholder="search…"' in b and 'title="press / to focus"' in b)
+              'placeholder="search…"' in b5 and 'title="press / to focus"' in b5)
         s, b, ct, cc = get_html("/lint")
         check("lint HTML 200", s == 200 and "lint" in b, str(s))
         s, b, ct, cc = get_html("/index")
