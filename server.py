@@ -43,13 +43,21 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs, unquote
 
-VERSION = "0.4.11"
+VERSION = "0.5.0"
 WIKI = Path(os.environ.get("WIKI_DIR", "/wiki"))
 PAGE_DIRS = ("entities", "concepts", "comparisons", "queries")      # graph node dirs
 try:
     import views as V
 except ImportError:
     V = None
+if V is not None:
+    V.VERSION_TAG = VERSION      # asset URLs are version-hashed; see views.shell
+
+# v0.5.0 (Simo, "Stop inlining!"): chrome CSS + JS and the graph engine are files
+# shared across pages, served from this allowlist only, immutable-cached. Page HTML
+# never carries inline <style>, <script> or JSON data — containers and attributes only.
+STATIC = {"wiki.css": "text/css", "shell.js": "text/javascript", "graph.js": "text/javascript"}
+STATIC_DIR = Path(__file__).resolve().parent / "assets"
 
 SPECIAL = ("SCHEMA.md", "index.md", "log.md")
 TYPES = {"entities": "entity", "concepts": "concept", "comparisons": "comparison", "queries": "query"}
@@ -367,6 +375,7 @@ HELP = """wiki-server __VERSION__ — a Karpathy-pattern knowledge wiki over HTT
   GET  /page?path=dir/name.md     read a page (X-Content-Sha256 header for optimistic writes)
   GET  /neighbors?path=...        {"out": links, "in": backlinks} - walk the graph from here
   GET  /graph                     nodes (path/title/tags) + edges; '?'-prefixed edges are broken
+  GET  /static/<file>             shared assets: wiki.css, shell.js, graph.js (immutable cache)
   GET  /lint                      orphans, thin outlinks, broken edges, index gaps, frontmatter
   POST /page {"path","content","note"?,"base"?}
              create/update (base = the sha you read; 409 if someone else wrote first);
@@ -412,6 +421,14 @@ class H(BaseHTTPRequestHandler):
         q = parse_qs(u.query)
         try:
             html = self.wants_html(q)
+            if u.path.startswith("/static/"):
+                name = u.path[len("/static/"):]
+                ct = STATIC.get(name)
+                f_ = STATIC_DIR / name
+                if ct is None or not f_.is_file():
+                    return self._send(404, {"error": "no such asset"})
+                return self._send(200, f_.read_bytes().decode("utf-8"), ct,
+                                  {"Cache-Control": "public, max-age=31536000, immutable"})
             if u.path == "/" and V is not None:
                 return self._send(200, V.page_home(sys.modules[__name__]), "text/html")
             if u.path == "/view" and V is not None:
