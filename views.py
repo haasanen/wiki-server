@@ -11,7 +11,8 @@ The API (JSON) stays the default for agents; browsers get these by sending
 """
 import html as H
 import json
-from urllib.parse import quote as urlquote
+from html.parser import HTMLParser
+from urllib.parse import quote as urlquote, urlparse
 import math
 import re
 from pathlib import Path
@@ -21,6 +22,111 @@ WIKILINK = re.compile(r"\[\[([^\]|#]+)(?:#([^\]|]*))?(?:\|([^\]]+))?\]\]")
 
 def esc(s):
     return H.escape(str(s), quote=True)
+
+
+class _RawHTMLSanitizer(HTMLParser):
+    """Allow only the small raw-HTML surface the Markdown renderer supports.
+
+    In particular, never pass through script-capable elements or event-handler
+    attributes.  Text in an unknown element is escaped as text; dangerous
+    containers are dropped with their contents.
+    """
+
+    allowed = {
+        "details": {"open"},
+        "summary": set(),
+        "img": {"src", "alt", "title", "loading", "width", "height"},
+    }
+    dangerous = {"script", "style", "iframe", "object", "embed", "svg", "math", "template"}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.out = []
+        self.suppress_tag = None
+        self.suppress_depth = 0
+
+    @staticmethod
+    def _safe_url(value):
+        if value is None:
+            return False
+        compact = re.sub(r"[\x00-\x20]+", "", value)
+        try:
+            scheme = urlparse(compact).scheme.lower()
+        except ValueError:
+            return False
+        if scheme in ("http", "https"):
+            return True
+        if not scheme:
+            return True                         # relative URL or protocol-relative URL
+        return scheme == "data" and bool(re.match(
+            r"^data:image/(?:png|gif|jpe?g|webp);base64,", compact, re.I))
+
+    def _attrs(self, tag, attrs):
+        out = []
+        for key, value in attrs:
+            key = key.lower()
+            if key not in self.allowed[tag] or key.startswith("on"):
+                continue
+            if key == "src" and not self._safe_url(value):
+                continue
+            if key in ("width", "height") and (value is None or not re.fullmatch(r"\d+", value)):
+                continue
+            if key == "loading" and value not in ("lazy", "eager"):
+                continue
+            if key == "open":
+                out.append(" open")
+            elif value is None:
+                out.append(f' {key}=""')
+            else:
+                out.append(f' {key}="{esc(value)}"')
+        return "".join(out)
+
+    def handle_starttag(self, tag, attrs):
+        tag = tag.lower()
+        if self.suppress_tag:
+            if tag == self.suppress_tag:
+                self.suppress_depth += 1
+            return
+        if tag in self.dangerous:
+            self.suppress_tag, self.suppress_depth = tag, 1
+            return
+        if tag not in self.allowed:
+            return
+        self.out.append(f"<{tag}{self._attrs(tag, attrs)}>")
+
+    def handle_startendtag(self, tag, attrs):
+        tag = tag.lower()
+        if self.suppress_tag or tag in self.dangerous or tag not in self.allowed:
+            return
+        self.out.append(f"<{tag}{self._attrs(tag, attrs)}>")
+        if tag != "img":
+            self.out.append(f"</{tag}>")
+
+    def handle_endtag(self, tag):
+        tag = tag.lower()
+        if self.suppress_tag:
+            if tag == self.suppress_tag:
+                self.suppress_depth -= 1
+                if self.suppress_depth <= 0:
+                    self.suppress_tag = None
+            return
+        if tag in self.allowed and tag != "img":
+            self.out.append(f"</{tag}>")
+
+    def handle_data(self, data):
+        if not self.suppress_tag:
+            self.out.append(esc(data))
+
+
+def sanitize_html(s: str) -> str:
+    """Sanitize a raw HTML fragment instead of trusting writer-supplied markup."""
+    parser = _RawHTMLSanitizer()
+    try:
+        parser.feed(s)
+        parser.close()
+    except Exception:
+        return esc(s)                           # fail closed on parser weirdness
+    return "".join(parser.out)
 
 
 # ---------- markdown -> html (complete coverage: CommonMark subset + wikilinks) ----
@@ -48,15 +154,15 @@ def _blocks(lines, lm):
     def flush():
         nonlocal para
         if para:
-            html = ""
-            for seg in para:
-                if seg.endswith("\x01"):
-                    html += inline(seg[:-1], lm) + "<br>"
-                else:
-                    if html and not html.endswith("<br>"):
-                        html += " "
-                    html += inline(seg, lm)
-            out.append("<p>" + html + "</p>")
+            # Parse the whole paragraph as one inline context.  Soft breaks
+            # become spaces and hard breaks keep their sentinel, so bold,
+            # links, wikilinks and other inline spans can cross a line break.
+            joined = []
+            for index, seg in enumerate(para):
+                joined.append(seg)
+                if index + 1 < len(para) and not seg.endswith("\x01"):
+                    joined.append(" ")
+            out.append("<p>" + inline("".join(joined), lm) + "</p>")
             para = []
 
     n = len(lines)
@@ -113,9 +219,9 @@ def _blocks(lines, lm):
             def a(col, aligns=aligns):
                 c2 = aligns[col] if col < len(aligns) else ""
                 if c2.startswith(":") and c2.endswith(":"):
-                    return ' style="text-align:center"'
+                    return ' class="align-center"'
                 if c2.endswith(":"):
-                    return ' style="text-align:right"'
+                    return ' class="align-right"'
                 return ""
             i += 2
             rows = []
@@ -152,7 +258,12 @@ def _blocks(lines, lm):
             continue
         if s.startswith("<details") or s.startswith("</details") or s.startswith("<summary") \
                 or s.startswith("</summary") or s.startswith("<img"):
-            flush(); out.append(s); i += 1; continue
+            flush()
+            clean = sanitize_html(s)
+            if clean:
+                out.append(clean)
+            i += 1
+            continue
         if not s:
             flush(); i += 1; continue
         # paragraph line; trailing two spaces = hard break marker
@@ -246,11 +357,48 @@ def _render_list(block_lines, lm):
     return "<%s%s%s>%s</%s>" % (name, attrs, start, "".join(html_items), name)
 
 
-def _bare(url, keep):
+def _has_inline_opener(prefix, delimiter, suffix=""):
+    """Whether prefix has an unpaired opener for a closing URL delimiter.
+
+    Delimiter runs are paired left-to-right.  ``suffix`` supplies the first
+    character after a run at the end of the prefix (normally the URL itself),
+    which matters for ``**https://example.com**``.
+    """
+    pattern = r"~+" if delimiter == "~~" else r"\*+"
+    stack = []
+    for match in re.finditer(pattern, prefix):
+        if len(match.group(0)) != len(delimiter):
+            continue
+        before = prefix[match.start() - 1] if match.start() else ""
+        after = prefix[match.end()] if match.end() < len(prefix) else suffix[:1]
+        can_open = bool(after) and not after.isspace()
+        can_close = bool(before) and not before.isspace()
+        if can_close and stack:
+            stack.pop()
+        elif can_open:
+            stack.append(match.start())
+    return bool(stack)
+
+
+def _bare(url, keep, prefix="", suffix=""):
     """bare-URL hit: link it, moving trailing punctuation out of the href/text."""
     core = url.rstrip(".,;:!?)")
     tail = url[len(core):]
-    return keep('<a href="%s">%s</a>%s' % (core, core, tail))
+    # Bare URLs are recognized before emphasis.  If the URL matcher swallowed
+    # a closing delimiter with a matching opener, put it back outside the
+    # stashed anchor so the surrounding inline rule can still see its pair.
+    # Without an opener, asterisks/tildes are legitimate URL characters.
+    while True:
+        for delimiter in ("***", "**", "~~", "*"):
+            if core.endswith(delimiter) and _has_inline_opener(prefix, delimiter, suffix):
+                core = core[:-len(delimiter)]
+                tail = delimiter + tail
+                break
+        else:
+            break
+    # Keep the anchor and its trailing punctuation as separate inline pieces;
+    # punctuation inside the token would hide closing emphasis delimiters.
+    return keep('<a href="%s">%s</a>' % (core, core)) + tail
 
 
 def inline(s: str, link_map=None) -> str:
@@ -286,7 +434,8 @@ def inline(s: str, link_map=None) -> str:
     s = re.sub(r"&lt;((?:https?|mailto):[^&\s]+?)&gt;",
                lambda m: keep('<a href="%s">%s</a>' % (m.group(1), m.group(1))), s)
     # bare URLs not already inside a generated tag: link them, trim trailing punctuation
-    s = re.sub(r"https?://[^\s<>\x00]+", lambda m: _bare(m.group(0), keep), s)
+    s = re.sub(r"https?://[^\s<>\x00]+", lambda m: _bare(
+        m.group(0), keep, m.string[:m.start()], m.string[m.start():]), s)
     s = re.sub(r"\*\*\*(?=\S)(.+?)(?<=\S)\*\*\*(?!\*)", lambda m: keep("<strong><em>" + m.group(1) + "</em></strong>"), s)
     s = re.sub(r"\*\*(?=\S)(.+?)(?<=\S)\*\*(?!\*)", lambda m: keep("<strong>" + m.group(1) + "</strong>"), s)
     s = re.sub(r"__(?=\S)(.+?)(?<=\S)__(?!_)", lambda m: keep("<strong>" + m.group(1) + "</strong>"), s)
@@ -296,7 +445,32 @@ def inline(s: str, link_map=None) -> str:
     s = re.sub(r"\[([ xX])\]", lambda m: keep('<span class="box%s"></span>' %
                (" done" if m.group(1) != " " else "")), s)
     s = s.replace("\x01", "<br>")
-    return re.sub(r"\x00(\d+)\x00", lambda m: toks[int(m.group(1))], s)
+    # Later rules can wrap an earlier stashed fragment (for example a link
+    # inside bold).  Restore repeatedly so those nested tokens are resolved too.
+    for _ in range(len(toks) + 1):
+        restored = re.sub(r"\x00(\d+)\x00", lambda m: toks[int(m.group(1))], s)
+        if restored == s:
+            break
+        s = restored
+    return s
+
+
+class _TitleText(HTMLParser):
+    """Collect only the visible text of an inline-rendered title."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts = []
+
+    def handle_data(self, data):
+        self.parts.append(data)
+
+
+def _title_text(title, lm):
+    parser = _TitleText()
+    parser.feed(inline(str(title), lm))
+    parser.close()
+    return "".join(parser.parts)
 
 
 # ---------- chrome ----------------------------------------------------------
@@ -365,7 +539,7 @@ def _fix_links(md_text, lm):
     return md_to_html(body, lm)
 
 
-def _frontmatter_chips(fm):
+def _frontmatter_chips(fm, core=None):
     if not fm:
         return ""
     bits = []
@@ -373,12 +547,29 @@ def _frontmatter_chips(fm):
         v = fm.get(k)
         if v:
             bits.append(f'<span class="chip">{esc(k)}: {esc(v)}</span>')
-    for t in (fm.get("tags") or []):
+    raw_tags = fm.get("tags") or []
+    if core is not None and hasattr(core, "parse_tags"):
+        tags = core.parse_tags(raw_tags)
+    elif isinstance(raw_tags, str):
+        # Standalone renderer use still gets collection semantics, not characters.
+        s = raw_tags.strip()
+        if s.startswith("[") and s.endswith("]"):
+            s = s[1:-1]
+        tags = []
+        for part in re.split(r"[,\[\]]|\s+-\s+", s):
+            tag = part.strip().strip("\"'").strip()
+            if tag and tag not in tags:
+                tags.append(tag)
+    elif isinstance(raw_tags, (list, tuple, set)):
+        tags = raw_tags
+    else:
+        tags = []
+    for t in tags:
         bits.append(f'<span class="chip">#{esc(t)}</span>')
     return '<div class="chips">' + "".join(bits) + "</div>"
 
 
-def page_view(core, q):
+def page_view(core, q, *, return_status=False):
     lm = _link_map(core)
     rel = q.get("path", [""])[0]
     target = rel or q.get("q", [""])[0]
@@ -391,13 +582,16 @@ def page_view(core, q):
                 p, rel = f, core.rel_of(f)
                 break
     if p is None or not p.is_file():
-        return shell("not found", f'<h1>no page</h1><p class="muted">{esc(target)!r} not found. '
+        body = shell("not found", f'<h1>no page</h1><p class="muted">{esc(target)!r} not found. '
                      f'Try <a href="/search?q={urlquote(Path(str(target)).name)}">search</a>.</p>')
+        return (404, body) if return_status else body
     rel = rel or core.rel_of(p)
     text = core.read_text(p)
     fm = core.frontmatter(text) if hasattr(core, "frontmatter") else {}
     nb = core.neighbors(rel)
     title = (fm or {}).get("title") or Path(rel).stem
+    title_html = inline(str(title), lm)
+    title_text = _title_text(title, lm)
     out_h = "".join(f'<a href="/view?path={H.escape(x)}">{esc(Path(x).name)}</a>' for x in nb["out"])
     in_h = "".join(f'<a href="/view?path={H.escape(x)}">{esc(Path(x).name)}</a>' for x in nb["in"])
     for x in nb["out"]:
@@ -417,16 +611,17 @@ def page_view(core, q):
         # (graph + link lists) sticky in a right rail; under 900px it stacks and the
         # connections fall below the prose, as before.
         side = f'<aside class="pagerail"><div class="side"><h3>connections</h3>{ego}{links}</div></aside>'
-        body = (f"<h1>{esc(title)}</h1>"
-                + f'<div class="pagewrap"><div class="prose">' + _frontmatter_chips(fm)
+        body = (f"<h1>{title_html}</h1>"
+                + f'<div class="pagewrap"><div class="prose">' + _frontmatter_chips(fm, core)
                 + f'<p class="muted">{esc(rel)} · <a href="/page?path={urlquote(rel)}">raw</a></p>'
                 + _fix_links(text, lm) + "</div>" + side + "</div>")
     else:
-        body = (f"<h1>{esc(title)}</h1>" + _frontmatter_chips(fm)
+        body = (f"<h1>{title_html}</h1>" + _frontmatter_chips(fm, core)
                 + f'<p class="muted">{esc(rel)} · <a href="/page?path={urlquote(rel)}">raw</a></p>'
                 + _fix_links(text, lm)
                 + f'<div class="side">{links}</div>')
-    return shell(title, body)
+    html = shell(title_text, body)
+    return (200, html) if return_status else html
 
 
 def page_search(core, q):
@@ -465,12 +660,14 @@ def ego_block(core, rel: str) -> str:
     client-side from the shared payload."""
     node_path = rel.rsplit(".", 1)[0]
     return ('<div class="egowrap"><div class="gwrap" data-ego="' + esc(node_path) + '"></div>'
-            + '<p class="muted" style="margin:6px 0 0">neighbourhood view &middot; '
+            + '<p class="muted ego-hint">neighbourhood view &middot; '
             + 'click a node to open its page &middot; <a href="/graph">whole graph</a></p></div>')
 
 
 def page_md(core, text: str, title: str) -> str:
-    return shell(title, f"<h1>{esc(title)}</h1>" + _fix_links(text, _link_map(core)))
+    lm = _link_map(core)
+    title_html = inline(str(title), lm)
+    return shell(_title_text(title, lm), f"<h1>{title_html}</h1>" + _fix_links(text, lm))
 
 
 def page_lint(core, d: dict) -> str:

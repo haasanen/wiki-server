@@ -142,5 +142,25 @@ check("small graph gets bigger labels", G.tierFor(10) >= 13 && G.tierFor(1) === 
   `tier(10)=${G.tierFor(10)} tier(1)=${G.tierFor(1)}`);
 check("big graph labels stay at body scale", G.tierFor(20) === 11 && G.tierFor(219) === 11);
 
+// ---- shared viewer contracts (not coordinate snapshots) ----------------------
+const full = G.buildSvg(g, "full", null);
+check("full graph SVG has intrinsic numeric dimensions",
+  /<svg[^>]*\swidth="\d+(?:\.\d+)?"\sheight="\d+(?:\.\d+)?"/.test(full.svg),
+  full.svg.slice(0, 180));
+check("full graph SVG uses no inline style", !/\sstyle\s*=/.test(full.svg));
+check("legend swatches use shared category classes",
+  ["sw-entity", "sw-concept", "sw-note", "sw-other"].some((c) => full.legend.includes(c)));
+
+const labelFont = G.fontSizeForViewBox(20, 200, 400);
+check("viewBox font preserves physical label size",
+  Math.abs(parseFloat(labelFont) * 400 / 200 - 20) < 0.01, labelFont);
+const frame = G.mobileFrame([0, 0, 400, 200], 0.5, { a: [100, 50], b: [300, 150] });
+check("mobile frame opens at no more than 45% graph width",
+  frame[2] <= 400 * 0.45 + 0.001, frame);
+check("mobile frame follows the measured box aspect",
+  Math.abs(frame[3] / frame[2] - 0.5) < 0.03, frame);
+check("empty graph frame remains finite",
+  G.mobileFrame([0, 0, 400, 200], 0.5, {}).every(Number.isFinite));
+
 console.log(failures ? `\n${failures} FAILURE(S)` : "\nALL GREEN");
 process.exit(failures ? 1 : 0);

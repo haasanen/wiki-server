@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -69,6 +70,37 @@ def req(method, path, obj=None):
         return e.code, body
 
 
+def raw_req(method, path, data):
+    """Send bytes verbatim for malformed-JSON and non-object regressions."""
+    r = urllib.request.Request(BASE + path, data=data, method=method,
+                               headers={"Content-Type": "application/json"})
+    try:
+        resp = urllib.request.urlopen(r, timeout=10)
+        body = resp.read().decode()
+        return resp.status, json.loads(body) if body else None
+    except urllib.error.HTTPError as e:
+        body = e.read().decode()
+        try:
+            body = json.loads(body)
+        except ValueError:
+            pass
+        return e.code, body
+
+
+def raw_status(request):
+    """Read the status from a verbatim HTTP request (including bad lengths)."""
+    with socket.create_connection(("127.0.0.1", PORT), timeout=5) as sock:
+        sock.sendall(request)
+        sock.shutdown(socket.SHUT_WR)
+        response = b""
+        while True:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            response += chunk
+    return int(response.split(b" ", 2)[1])
+
+
 def page(stem, title, body, links, tags="test", typ="entity"):
     links = "\n".join(f"See [[{l}]]." for l in links)
     return (f"---\ntitle: {title}\ncreated: 2026-01-01\nupdated: 2026-01-01\ntype: {typ}\n"
@@ -81,7 +113,9 @@ def main():
     for d in ("entities", "concepts", "comparisons", "queries"):
         (wiki / d).mkdir(parents=True)
     (wiki / "SCHEMA.md").write_text("# Wiki Schema\n\ntest schema\n")
-    (wiki / "index.md").write_text("# Wiki Index\n\n## Entities\n\n## Concepts\n\n## Comparisons\n\n## Queries\n")
+    (wiki / "index.md").write_text(
+        "# Wiki Index\n\n> Last updated: 2000-01-01 | Total pages: 99\n\n"
+        "## Entities\n\n## Concepts\n\n## Comparisons\n\n## Queries\n")
     (wiki / "log.md").write_text("# Wiki Log\n\n> Append-only.\n\n## [2026-01-01] create | seed\n")
     (wiki / "entities" / "alpha.md").write_text(page("alpha", "Alpha", "The alpha thing with widgetword detail.", ["beta", "missing"]))
     (wiki / "concepts" / "beta.md").write_text(page("beta", "Beta", "Beta concept, alpha-related.", ["alpha"], typ="concept"))
@@ -113,7 +147,8 @@ def main():
         s, b, _ = get("/log")
         check("log whole", s == 200 and "seed" in b, str(s))
         s, b, _ = get("/log?tail=0")
-        check("log tail header kept", s == 200 and b.startswith("# Wiki Log"), str(s))
+        check("log tail zero is header only", s == 200 and b.startswith("# Wiki Log") and "seed" not in b, str(s))
+        check("log invalid tail refused", get("/log?tail=nope")[0] == 400)
         s, b, _ = get("/search?q=widgetword")
         check("search hit", s == 200 and len(b) == 1 and b[0]["path"] == "entities/alpha.md" and b[0]["title"] == "Alpha", str(b))
         s, b, _ = get("/search?q=widgetword&limit=0")
@@ -127,6 +162,7 @@ def main():
         check("page ext optional", s == 200, str(s))
         s, b, _ = get("/page?path=entities/nope.md")
         check("404 did_you_mean", s == 404 and "did_you_mean" in b, str(b))
+        check("neighbors missing is 404 not crash", get("/neighbors?path=entities/nope.md")[0] == 404)
         for bad in ("../etc/passwd", "secrets/x.md", "/etc/x.md", "..%2f..%2fetc%2fpasswd.md"):
             s, _, _ = get(f"/page?path={bad}")
             check(f"traversal/dir guard {bad}", s == 400, str(s))
@@ -145,6 +181,7 @@ def main():
         check("create sha returned", len(b.get("sha", "")) == 16, str(b))
         idx = (wiki / "index.md").read_text()
         check("index got gamma line", "[[gamma]]" in idx and idx.index("## Comparisons") > idx.index("[[gamma]]"), idx[:400])
+        check("index metadata refreshed on create", "Total pages: 3" in idx and "2000-01-01" not in idx, idx[:180])
         check("no warnings on good page", "warnings" not in b, str(b))
         log = (wiki / "log.md").read_text()
         check("log create entry", "create | concepts/gamma.md" in log and "seeded gamma" in log)
@@ -161,7 +198,13 @@ def main():
         check("empty content refused", req("POST", "/page", {"path": "concepts/x", "content": "  "})[0] == 400)
         check("one-line content refused", req("POST", "/page", {"path": "concepts/x", "content": "just one line"})[0] == 400)
         check("bad path refused", req("POST", "/page", {"path": "secrets/x.md", "content": "a\nb"})[0] == 400)
-        check("invalid json refused", req("POST", "/page", None)[0] in (400, 200) or True)  # empty obj is valid JSON below
+        check("malformed JSON refused", raw_req("POST", "/page", b"{not-json")[0] == 400)
+        negative_length = (b"POST /page HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                           b"Content-Type: application/json\r\nContent-Length: -1\r\n"
+                           b"Connection: close\r\n\r\n{}")
+        check("negative Content-Length refused", raw_status(negative_length) == 400)
+        for payload in (b"[]", b"null", b'"text"'):
+            check(f"non-object JSON refused {payload!r}", raw_req("POST", "/page", payload)[0] == 400)
         s, b = req("POST", "/log", {"note": "curator run 7: nothing to do"})
         check("POST /log note", s == 200 and "curator run 7" in (wiki / "log.md").read_text(), str(b))
         check("POST /log empty note", req("POST", "/log", {"note": ""})[0] == 400)
@@ -179,12 +222,27 @@ def main():
         s, b = req("DELETE", "/page?path=concepts/thin.md&note=test+cleanup")
         check("delete", s == 200 and not (wiki / "concepts" / "thin.md").exists(), str(b))
         check("delete removed index line", "[[concepts/thin]]" not in (wiki / "index.md").read_text())
+        check("delete refreshes index metadata", "Total pages: 3" in (wiki / "index.md").read_text())
         check("delete logged", "delete | concepts/thin.md" in (wiki / "log.md").read_text())
         check("delete 404 missing", req("DELETE", "/page?path=concepts/thin.md")[0] == 404)
+        check("special page delete refused", req("DELETE", "/page?path=index.md")[0] == 403)
+        check("special page survives refused delete", (wiki / "index.md").is_file())
 
         print("== lint")
         s, b, _ = get("/lint")
         check("lint shape", s == 200 and b["pages"] == 3, str(b)[:200])
+
+        # The response hash must describe the bytes that a fresh GET actually
+        # returns, including CRLF and trailing-whitespace normalization.
+        raw = "first line\r\nsecond line   \t"
+        s, bn = req("POST", "/page", {"path": "queries/normalized", "content": raw})
+        s2, stored, hn = get("/page?path=queries/normalized.md")
+        check("POST normalization matches fresh GET",
+              s == 200 and s2 == 200 and stored == "first line\nsecond line\n"
+              and bn.get("sha") == hn.get("X-Content-Sha256"), str((s, s2, stored, bn, hn)))
+        s3, bu = req("POST", "/page", {"path": "queries/normalized", "content": "first line\nsecond line\nthird line", "base": bn.get("sha", "")})
+        check("normalized response sha is usable as base", s3 == 200, str(bu))
+
         # index summaries: no mid-link truncation, no raw **, no self-title doubling (v0.3.0 mobile render bug)
         long_body = ("x " * 200) + " ends here. tail [[alpha]] never in first 160 chars at all " * 3
         s, bg = req("POST", "/page", {"path": "queries/longpage", "content": page("longpage", "Longpage", "**Bold bit** " + long_body, ["alpha", "beta"], typ="query")})
@@ -249,6 +307,11 @@ def main():
         check("home shows index links", 'href="/view?path=' in b, b[:200])
         s, b, ct, cc = get_html("/view?path=queries/q0.md")
         check("page view 200 + wikilinks resolved", s == 200 and 'href="/view?path=entities/alpha.md"' in b, b[:200])
+        s_missing, b_missing, _, _ = get_html("/view?path=entities/nope.md")
+        check("missing HTML view is a real 404", s_missing == 404 and "<h1>no page</h1>" in b_missing, str(s_missing))
+        s_csp, b_csp, h_csp = get("/view?path=queries/q0.md&html=1")
+        csp = h_csp.get("Content-Security-Policy", "")
+        check("HTML response has restrictive CSP", s_csp == 200 and "default-src 'self'" in csp and "object-src 'none'" in csp, csp)
 
         # v0.4.6 milestone (Simo: "when I open up one of the wiki pages, I want to
         # see linked neighbours, in the same graph style and tooling as the whole
@@ -263,6 +326,8 @@ def main():
         check("page HTML carries no inline svg (container only)", "<svg" not in beg, beg[:120])
         s3, b3, _, _ = get_html("/view?path=queries/q0.md")
         check("ego container is stable (same input, same output)", b3 == beg)
+        check("page HTML carries no inline style attributes", "style=" not in beg)
+        check("ego hint uses shared CSS", 'class="muted ego-hint"' in beg)
         s4, b4, _, _ = get_html("/view?path=index.md")
         check("non-node page still renders (container only; graph.js drops orphans)",
               "data-ego=" in b4 and "<svg" not in b4 and "<h1>" in b4, b4[:120])
@@ -273,7 +338,8 @@ def main():
               and '<script defer src="/static/shell.js?v=' in b5
               and '<script defer src="/static/graph.js?v=' in b5, b5[:200])
         check("page HTML never inlines code or data (Simo 2026-11-08, no exceptions)",
-              "<style" not in b5 and re.search(r"<script(?![^>]*\bsrc=)", b5) is None
+              "<style" not in b5 and "style=" not in b5
+              and re.search(r"<script(?![^>]*\bsrc=)", b5) is None
               and "application/json" not in b5, b5[:120])
 
         # placement contract (Simo questioned top-of-page): the neighbourhood graph
@@ -283,6 +349,39 @@ def main():
               beg.find("Query answer") < beg.find('class="egowrap"') < beg.find("<h3>out links</h3>")
               and beg.find('<h1>') < beg.find('class="egowrap"'),
               f'prose={beg.find("Query answer")} ego={beg.find(chr(34)+"egowrap"+chr(34))} lists={beg.find("<h3>out links</h3>")}')
+        # Frontmatter tags are collections in both the graph API and HTML chips.
+        req("POST", "/page", {"path": "queries/tagpage", "content": page("tagpage", "Tagpage", "tag collection", ["alpha", "beta"], tags="test, alpha, beta", typ="query")})
+        s_tag, b_tag, _, _ = get_html("/view?path=queries/tagpage.md")
+        check("frontmatter tags render as whole chips",
+              all(f'<span class="chip">#{tag}</span>' in b_tag for tag in ("test", "alpha", "beta"))
+              and '<span class="chip">#t</span>' not in b_tag, b_tag[:500])
+
+        # Frontmatter titles are inline text too: links/emphasis belong in the
+        # visible h1, while the HTML document title stays plain text.
+        req("POST", "/page", {"path": "queries/titlepage", "content":
+                              page("titlepage", "Title [[alpha]] and **bold**",
+                                   "title inline", ["alpha"], typ="query")})
+        s_title, b_title, _, _ = get_html("/view?path=queries/titlepage.md")
+        check("frontmatter title renders inline link and emphasis",
+              s_title == 200 and '<h1>Title <a href="/view?path=entities/alpha.md">alpha</a> and <strong>bold</strong></h1>' in b_title,
+              b_title[:700])
+        title_head = b_title.split("<title>", 1)[1].split("</title>", 1)[0]
+        check("document title is plain text",
+              title_head == "Title alpha and bold — wiki" and "[[" not in title_head and "**" not in title_head,
+              title_head)
+
+        # Raw HTML is a narrow safe surface, not a script-capable passthrough.
+        raw_body = ("<details><summary>safe</summary>\nhidden\n</details>\n"
+                    "<details><script>alert(1)</script></details>\n"
+                    "<img src=\"x\" onerror=\"alert(2)\">\n"
+                    "<details onclick=\"alert(3)\"><summary onmouseover=\"alert(4)\">x</summary></details>")
+        req("POST", "/page", {"path": "queries/rawhtml", "content": page("rawhtml", "Rawhtml", raw_body, ["alpha", "beta"], typ="query")})
+        s_raw, b_raw, _, _ = get_html("/view?path=queries/rawhtml.md")
+        check("safe details passthrough remains", "<details><summary>safe</summary>" in b_raw)
+        check("raw HTML scripts and handlers are removed",
+              "alert(1)" not in b_raw and "onerror=" not in b_raw and "onclick=" not in b_raw
+              and "onmouseover=" not in b_raw and "<script>alert" not in b_raw, b_raw[:1000])
+
         # task checkboxes + strikethrough render as glyphs, not raw [ ] / ~~
         req("POST", "/page", {"path": "queries/tasks", "content": page("tasks", "Tasks", "- [ ] todo item here\n- [x] done item here\n- ~~struck~~ text\n", ["alpha", "beta"], typ="query")})
         s, b, ct, cc = get_html("/view?path=queries/tasks.md")
@@ -291,10 +390,15 @@ def main():
               and '<li class="task"><span class="box done"></span>' in b and "<del>struck</del>" in b
               and "[ ]" not in b and "~~" not in b, b[b.find("todo item")-120:b.find("todo item")+40] if "todo item" in b else b[:150])
         # markdown tables render as real <table> (notes use them heavily)
-        tbl = "Capable:\n\n| Tool | Status |\n|---|---|\n| `wvg` | **alive** |\n| pywidevine | dead |\n\nSee [[alpha]]."
+        tbl = "Capable:\n\n| Tool | Status | Mode |\n|---:|:---:|---:|\n| `wvg` | **alive** | x |\n| pywidevine | dead | y |\n\nSee [[alpha]]."
         req("POST", "/page", {"path": "queries/tablepage", "content": page("tablepage", "Tablepage", tbl, ["alpha", "beta"], typ="query")})
         s2t, b2t, ct2t, cc2t = get_html("/view?path=queries/tablepage.md")
-        check("table renders", "<table>" in b2t and b2t.count("<tr>") >= 3 and "<th>Tool</th>" in b2t and "<strong>alive</strong>" in b2t, b2t[b2t.find("<table"):b2t.find("<table")+120])
+        check("table renders with shared alignment classes",
+              "<table>" in b2t and b2t.count("<tr>") >= 3
+              and '<th class="align-right">Tool</th>' in b2t
+              and '<th class="align-center">Status</th>' in b2t
+              and "<strong>alive</strong>" in b2t and "style=" not in b2t,
+              b2t[b2t.find("<table"):b2t.find("<table")+180])
         s, b, ct, cc = get_html("/search?q=alpha")
         check("search HTML 200", s == 200 and "result" in b, str(s))
         s, b, ct, cc = get_html("/graph")
@@ -315,7 +419,8 @@ def main():
               s == 200 and "javascript" in h.get("Content-Type", "")
               and "immutable" in h.get("Cache-Control", "")
               and "innerWidth < 560" in b and "PF" in b and '"/graph"' in b
-              and "function layout" in b, str((s, h.get("Content-Type"))))
+              and "function layout" in b and "font-size=" in b
+              and "style=" not in b and ".style" not in b, str((s, h.get("Content-Type"))))
         s, b, h = get("/static/%2e%2e%2fserver.py")
         check("unknown/traversal static name 404s (allowlist)", s == 404, str(s))
         check("search hint moved from placeholder to title (no clipping on phones)",

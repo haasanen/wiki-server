@@ -43,7 +43,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs, unquote
 
-VERSION = "0.5.0"
+VERSION = "0.5.1"
 WIKI = Path(os.environ.get("WIKI_DIR", "/wiki"))
 PAGE_DIRS = ("entities", "concepts", "comparisons", "queries")      # graph node dirs
 try:
@@ -108,6 +108,34 @@ def frontmatter(text: str) -> dict:
     return fm
 
 
+def parse_tags(value) -> list[str]:
+    """Parse inline or continued frontmatter tags into a clean collection.
+
+    The frontmatter reader intentionally stays flat; both the graph and the HTML
+    chips use this one parser so a string such as ``[one, two]`` never becomes
+    a sequence of one-character chips.
+    """
+    if value is None:
+        return []
+    if isinstance(value, str):
+        s = value.strip()
+        if s.startswith("[") and s.endswith("]"):
+            s = s[1:-1]
+        parts = re.split(r"[,\[\]]|\s+-\s+", s)
+    elif isinstance(value, (list, tuple, set)):
+        parts = []
+        for item in value:
+            parts.extend(parse_tags(item))
+    else:
+        return []
+    out = []
+    for part in parts:
+        tag = str(part).strip().strip("\"'").strip()
+        if tag and tag not in out:
+            out.append(tag)
+    return out
+
+
 def title_of(text: str, fallback: str) -> str:
     m = re.search(r"(?m)^#\s+(.+)$", text)
     if m:
@@ -138,6 +166,16 @@ def rel_of(p: Path) -> str:
 
 def sha_of(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:16]
+
+
+def normalize_content(content: str) -> str:
+    """Return the canonical bytes' text: LF endings and one final newline.
+
+    GET reads with universal-newline handling, so hashing the original POST
+    string can disagree with the stored file.  Keep internal hard-break spaces,
+    but trim only whitespace at the end of the whole document.
+    """
+    return content.replace("\r\n", "\n").replace("\r", "\n").rstrip() + "\n"
 
 
 def pages_path(rel: str) -> Path:
@@ -203,7 +241,7 @@ def graph() -> dict:
     for rel in sorted(page_paths):
         stem = Path(rel).stem
         text = read_text(WIKI / rel)
-        tags = [t.strip() for t in re.split(r"[,\[\]]", frontmatter(text).get("tags", "")) if t.strip()]
+        tags = parse_tags(frontmatter(text).get("tags", ""))
         nodes.append({"path": rel.rsplit(".", 1)[0], "title": title_of(text, stem), "tags": tags})
         for t in edges_from(text, stem):
             hit = resolve_target(t, page_paths)
@@ -243,7 +281,7 @@ def atomic_write(p: Path, content: str) -> None:
     fd, tmp = tempfile.mkstemp(dir=p.parent, suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(content.rstrip() + "\n")
+            f.write(normalize_content(content))
         os.replace(tmp, p)
     finally:
         if os.path.exists(tmp):
@@ -268,6 +306,36 @@ def index_line_for(rel: str, text: str) -> str:
     return f"- [[{stem}]] — {first}" if first else f"- [[{stem}]] — {title}"
 
 
+INDEX_META_RE = re.compile(
+    r"^(?P<prefix>\s*(?:>\s*)?)Last updated:.*\|\s*Total pages:\s*\d+\s*$"
+)
+
+
+def _refresh_index_metadata(lines: list[str]) -> bool:
+    """Refresh the derived page count/date in the index header.
+
+    The markdown files remain the source of truth.  This is deliberately done in
+    the same locked index write as the entry change, including deletions that
+    did not have an existing entry to remove.
+    """
+    stamp = time.strftime("%Y-%m-%d")
+    meta = f"Last updated: {stamp} | Total pages: {len(ok_pages())}"
+    for i, line in enumerate(lines):
+        m = INDEX_META_RE.match(line)
+        if m:
+            lines[i] = f"{m.group('prefix')}{meta}"
+            return True
+    # Older/custom indexes may not have the derived line yet.  Add it next to
+    # the title/introduction rather than leaving stale metadata to drift.
+    at = 1 if lines and lines[0].startswith("#") else 0
+    while at < len(lines) and (not lines[at].strip() or lines[at].lstrip().startswith(">")):
+        at += 1
+    lines.insert(at, f"> {meta}")
+    if at + 1 < len(lines) and lines[at + 1].strip():
+        lines.insert(at + 1, "")
+    return True
+
+
 def update_index(rel: str, text: str, *, remove: bool = False) -> None:
     """Add or refresh the page's line in index.md (or remove it). Locked: the index is the one
     shared file, so every index edit runs under its lock."""
@@ -283,28 +351,35 @@ def update_index(rel: str, text: str, *, remove: bool = False) -> None:
         lines = cur.splitlines()
         matches = [i for i, l in enumerate(lines) if l.strip().startswith(f"- [[{stem}]]")]
         at = matches[0] if matches else None
+        changed = False
         if remove:
             for i in reversed(matches):
                 del lines[i]
-            if matches:
-                atomic_write(idx, "\n".join(lines).rstrip() + "\n")
-            return
-        for i in reversed(matches[1:]):
-            del lines[i]                 # self-heal historical duplicate lines
-        new = index_line_for(rel, text)
-        if at is None:
-            header = f"## {SECTION[rel.split('/', 1)[0]]}"
-            h = next((i for i, l in enumerate(lines) if l.strip() == header), None)
-            if h is None:
-                lines += ["", header, new]
-            else:
-                end = next((i for i in range(h + 1, len(lines)) if lines[i].startswith("## ")), len(lines))
-                while end > h + 1 and not lines[end - 1].strip():
-                    end -= 1
-                lines.insert(end, new)
-        elif lines[at] != new:
-            lines[at] = new                                         # refresh the summary on update
-        atomic_write(idx, "\n".join(lines).rstrip() + "\n")
+            changed = bool(matches)
+        else:
+            if len(matches) > 1:
+                changed = True
+            for i in reversed(matches[1:]):
+                del lines[i]                 # self-heal historical duplicate lines
+            new = index_line_for(rel, text)
+            if at is None:
+                header = f"## {SECTION[rel.split('/', 1)[0]]}"
+                h = next((i for i, l in enumerate(lines) if l.strip() == header), None)
+                if h is None:
+                    lines += ["", header, new]
+                else:
+                    end = next((i for i in range(h + 1, len(lines)) if lines[i].startswith("## ")), len(lines))
+                    while end > h + 1 and not lines[end - 1].strip():
+                        end -= 1
+                    lines.insert(end, new)
+                changed = True
+            elif lines[at] != new:
+                lines[at] = new                                     # refresh the summary on update
+                changed = True
+        if _refresh_index_metadata(lines):
+            changed = True
+        if changed or not remove:
+            atomic_write(idx, "\n".join(lines))
 
 
 def append_log(entry: str) -> None:
@@ -401,6 +476,15 @@ class H(BaseHTTPRequestHandler):
             # the .md files are the ground truth; HTML is rendered on demand, so browsers
             # must revalidate rather than trust heuristic caching (no stale views)
             self.send_header("Cache-Control", "no-cache")
+            # Raw markdown is writer-controlled, but it must not become an HTML
+            # script boundary.  Shared assets remain same-origin; images may be
+            # remote/data images, while scripts, objects and frames stay locked down.
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'self'; script-src 'self'; style-src 'self'; "
+                "img-src 'self' data: https: http:; connect-src 'self'; "
+                "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+            )
         self.send_header("Content-Length", str(len(data)))
         for k, v in (extra_headers or {}).items():
             self.send_header(k, v)
@@ -432,7 +516,8 @@ class H(BaseHTTPRequestHandler):
             if u.path == "/" and V is not None:
                 return self._send(200, V.page_home(sys.modules[__name__]), "text/html")
             if u.path == "/view" and V is not None:
-                return self._send(200, V.page_view(sys.modules[__name__], q), "text/html")
+                status, body = V.page_view(sys.modules[__name__], q, return_status=True)
+                return self._send(status, body, "text/html")
             if u.path == "/health":
                 return self._send(200, {"status": "ok", "pages": len(ok_pages()), "service": "wiki", "version": VERSION})
             if u.path == "/help":
@@ -452,9 +537,14 @@ class H(BaseHTTPRequestHandler):
                     return self._send(404, {"error": "no log"})
                 text = read_text(f)
                 tail = q.get("tail", [""])[0]
-                if tail.isdigit():
+                if tail:
+                    if not tail.isdigit():
+                        return self._send(400, {"error": "tail must be a non-negative integer"})
+                    count = int(tail)
                     parts = re.split(r"(?m)(?=^## )", text)
-                    text = "".join(parts[:1] + parts[-int(tail):])
+                    # parts[-0:] is the whole list, not an empty selection.
+                    selected = parts[:1] + (parts[-count:] if count else [])
+                    text = "".join(selected)
                 if html and V is not None:
                     return self._send(200, V.page_md(sys.modules[__name__], text, "log"), "text/html")
                 return self._send(200, text, "text/markdown")
@@ -483,11 +573,11 @@ class H(BaseHTTPRequestHandler):
                 p = resolve(rel)
                 if p is None:
                     return self._send(400, {"error": f"bad path {rel!r}; pages live under {'/'.join(PAGE_DIRS)}/"})
-                if u.path == "/neighbors":
-                    return self._send(200, neighbors(rel))
                 if not p.is_file():
                     return self._send(404, {"error": f"no page {rel}", "did_you_mean": [
                         h["path"] for h in search(Path(rel).stem, limit=3)]})
+                if u.path == "/neighbors":
+                    return self._send(200, neighbors(rel))
                 text = read_text(p)
                 return self._send(200, text, "text/markdown", {"X-Content-Sha256": sha_of(text)})
             return self._send(404, {"error": "see /help for routes"})
@@ -501,24 +591,45 @@ class H(BaseHTTPRequestHandler):
             n = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             return self._send(400, {"error": "bad Content-Length"})
+        if n < 0:
+            return self._send(400, {"error": "bad Content-Length"})
         if n > MAX_BODY:
             return self._send(413, {"error": "body too large"})
         try:
             body = json.loads(self.rfile.read(n) if n else b"{}")
         except ValueError as e:
             return self._send(400, {"error": f"invalid JSON: {e}"})
+        if not isinstance(body, dict):
+            return self._send(400, {"error": "JSON body must be an object"})
         try:
             if u.path == "/log":                                      # note-only writers (curator runs)
-                note = str(body.get("note", "")).strip()
+                note = body.get("note", "")
+                if note is None:
+                    note = ""
+                if not isinstance(note, str):
+                    return self._send(400, {"error": "note must be a string"})
+                note = note.strip()
                 if not note:
                     return self._send(400, {"error": "note required"})
                 append_log(f"## [{time.strftime('%Y-%m-%d')}] note | {note}")
                 return self._send(200, {"logged": True})
             if u.path != "/page":
                 return self._send(404, {"error": "POST is /page and /log only"})
-            rel, content = str(body.get("path", "")), str(body.get("content", ""))
-            if not content.strip() or "\n" not in content:
+            rel = body.get("path", "")
+            raw_content = body.get("content", "")
+            note = body.get("note", "")
+            base = body.get("base")
+            if not isinstance(rel, str) or not isinstance(raw_content, str):
+                return self._send(400, {"error": "path and content must be strings"})
+            if note is None:
+                note = ""
+            if not isinstance(note, str) or (base is not None and not isinstance(base, str)):
+                return self._send(400, {"error": "note and base must be strings"})
+            if not raw_content.strip() or len(raw_content.splitlines()) < 2:
                 return self._send(400, {"error": "content is empty or one line: refusing to clobber a page"})
+            # Use this exact canonical text for validation, storage, index summary,
+            # optimistic-lock response and the returned SHA.
+            content = normalize_content(raw_content)
             p = resolve(rel)
             if p is None:
                 return self._send(400, {"error": f"bad path {rel!r}; pages live under {'/'.join(PAGE_DIRS)}/"})
@@ -526,14 +637,14 @@ class H(BaseHTTPRequestHandler):
             warnings = validate_content(rel, content)
             with pathlock(rel):
                 existed = p.is_file()
-                if existed and body.get("base"):
+                if existed and base:
                     cur = sha_of(read_text(p))
-                    if cur != body["base"]:
+                    if cur != base:
                         return self._send(409, {"error": f"page changed since you read it (now {cur}); "
                                                          "re-read, merge, write with the new base"})
                 atomic_write(p, content)
             update_index(rel, content)
-            note = str(body.get("note") or "").strip()
+            note = note.strip()
             append_log(f"## [{time.strftime('%Y-%m-%d')}] {'create' if not existed else 'update'} | {rel}"
                        + (f"\n- {note} (via api)" if note else ""))
             return self._send(200, {"path": rel, "created": not existed, "sha": sha_of(content),
@@ -550,6 +661,8 @@ class H(BaseHTTPRequestHandler):
             if p is None:
                 return self._send(400, {"error": f"bad path {rel!r}; pages live under {'/'.join(PAGE_DIRS)}/"})
             rel = rel_of(p)
+            if rel in SPECIAL:
+                return self._send(403, {"error": f"special page {rel} cannot be deleted"})
             with pathlock(rel):
                 if not p.is_file():
                     return self._send(404, {"error": f"no page {rel}"})

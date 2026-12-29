@@ -489,9 +489,11 @@
         esc(nd.path) + esc(nd.title || "") + '</title></circle><text' + anchor + ' x="' + tx +
         '" y="3"><tspan>' + stem + '</tspan></text></a></g>');
     });
-    var st = "font-size:" + (L.tier % 1 ? L.tier.toFixed(1) : L.tier.toFixed(0)) + "px;";
-    if (mode === "full") st += "width:min(100%,calc(88vh*" + vw.toFixed(4) + "/" + vh.toFixed(4) + "));";
-    var svg = '<svg id="gsvg" style="' + st + '" viewBox="' + vx.toFixed(0) + " " + vy.toFixed(0) +
+    var fontSize = (L.tier % 1 ? L.tier.toFixed(1) : L.tier.toFixed(0)) + "px";
+    // Numeric SVG attributes provide an intrinsic size without an inline style.
+    // attach() refines the full-graph box to the available viewport on resize.
+    var dims = mode === "full" ? ' width="' + vw.toFixed(2) + '" height="' + vh.toFixed(2) + '"' : "";
+    var svg = '<svg id="gsvg" font-size="' + fontSize + '"' + dims + ' viewBox="' + vx.toFixed(0) + " " + vy.toFixed(0) +
       " " + vw.toFixed(0) + " " + vh.toFixed(0) + '" xmlns="http://www.w3.org/2000/svg">' +
       defs + lines.join("") + circles.join("") + "</svg>";
     // legend: real swatches + counts, zero-count categories hidden, everything
@@ -506,17 +508,35 @@
     [["entity", GRAPH_COLORS.entities], ["concept", GRAPH_COLORS.concepts],
      ["note", GRAPH_COLORS.queries], ["other", GRAPH_COLORS.other]].forEach(function (pr) {
       var nn = counts[pr[1]] || 0;
-      if (nn) rows += '<i class="sw" style="background:' + pr[1] + '"></i>' + pr[0] +
+      if (nn) rows += '<i class="sw sw-' + pr[0] + '"></i>' + pr[0] +
         ' <span class="muted">' + nn + "</span><br>";
     });
     rows += '<svg width="20" height="10" class="lgs"><line x1="1" y1="5" x2="13" y2="5" stroke="#58626d"/>' +
       '<path d="M12,2 L19,5 L12,8 z" fill="#58626d"/></svg>one-way <span class="muted">' + oneway + "</span><br>";
     rows += '<span class="ll"></span>mutual <span class="muted">' + mutual + "</span>";
     if (broken.length) rows += '<br><span class="llb"></span>broken <span class="muted">' + broken.length + "</span>";
-    rows += '<div class="muted" style="font-size:.7rem">' +
+    rows += '<div class="muted graph-hint">' +
       '<span class="hint-m">scroll = zoom &middot; drag = pan &middot; F = fit</span>' +
       '<span class="hint-t">pinch = zoom &middot; drag = pan &middot; tap fit</span></div>';
     return { svg: svg, legend: rows, L: L, vb: [vx, vy, vw, vh] };
+  }
+
+  // Pure viewBox helpers keep the mobile and physical-label contracts testable
+  // without a DOM; attach() supplies the measured box and current body font.
+  function fontSizeForViewBox(bodyFont, viewBoxWidth, cssWidth) {
+    return (bodyFont * viewBoxWidth / (cssWidth || viewBoxWidth)).toFixed(2) + "px";
+  }
+
+  function mobileFrame(vb0, boxAr, pos) {
+    var cxm = 0, cym = 0;
+    var ks = Object.keys(pos);
+    ks.forEach(function (p) { cxm += pos[p][0]; cym += pos[p][1]; });
+    if (ks.length) { cxm /= ks.length; cym /= ks.length; }
+    var w2 = Math.min(vb0[2] * 0.45, vb0[2] * vb0[3] / Math.max(vb0[3], boxAr * vb0[2]));
+    w2 = Math.max(w2, vb0[2] * 0.08);
+    var h2 = Math.max(w2 * boxAr, vb0[3] * 0.08);
+    if (h2 > vb0[3] * 1.6) { h2 = vb0[3] * 1.6; w2 = h2 / boxAr; }
+    return [cxm - w2 / 2, cym - h2 / 2, w2, h2];
   }
 
   function attach(cont, rendered) {
@@ -531,9 +551,19 @@
     var nav = cont.querySelector(".gnav");
     var parts = (svg.getAttribute("viewBox") || "0 0 1000 720").split(" ").map(Number);
     var vb0 = parts.slice(), vb = parts.slice();
+    function sizeFull() {
+      if (!cont.classList.contains("full")) return;
+      var availW = cont.clientWidth || Math.max(1, (window.innerWidth || 1000) - 32);
+      var availH = Math.max(1, (window.innerHeight || 800) * 0.88);
+      var ar = vb0[2] / vb0[3];
+      var w = Math.min(availW, availH * ar);
+      svg.setAttribute("width", w.toFixed(2));
+      svg.setAttribute("height", (w / ar).toFixed(2));
+    }
     function clampBox() {
       var full = cont.classList.contains("full");
-      var bw = cont.clientWidth || 1, bh = cont.clientHeight || 1;
+      var bw = svg.clientWidth || cont.clientWidth || 1;
+      var bh = svg.clientHeight || cont.clientHeight || 1;
       var w = vb[2], h = vb[3];
       if (full) { if (w < bw * 0.08) { w = bw * 0.08; h = w * vb0[3] / vb0[2]; } if (h < bh * 0.08) { h = bh * 0.08; w = h * vb0[2] / vb0[3]; } }
       else if (w < vb0[2] * 0.2) { w = vb0[2] * 0.2; h = vb0[3] * 0.2; }
@@ -544,20 +574,19 @@
     }
     function setvb() {
       svg.setAttribute("viewBox", vb[0].toFixed(1) + " " + vb[1].toFixed(1) + " " + vb[2].toFixed(1) + " " + vb[3].toFixed(1));
-      svg.style.fontSize = (PF * vb[2] / (svg.clientWidth || vb[2])).toFixed(2) + "px";
+      // Presentation attribute, not an inline style: keep the physical text
+      // size invariant while still satisfying the no-inline-style HTML contract.
+      // Re-read the fluid body font on every update so viewport resizes do not
+      // leave labels at the old physical size.
+      var pf = parseFloat(getComputedStyle(document.body).fontSize) || PF;
+      svg.setAttribute("font-size", fontSizeForViewBox(pf, vb[2], svg.clientWidth));
     }
     if (cont.classList.contains("full") && window.innerWidth < 560) {
-      var boxAr = (cont.clientHeight || 1) / (cont.clientWidth || 1);
-      var cxm = 0, cym = 0;
-      var ks = Object.keys(rendered.L.pos);
-      ks.forEach(function (p) { cxm += rendered.L.pos[p][0]; cym += rendered.L.pos[p][1]; });
-      if (ks.length) { cxm /= ks.length; cym /= ks.length; }
-      var w2 = Math.min(vb0[2] * 0.45, vb0[2] * vb0[3] / Math.max(vb0[3], boxAr * vb0[2]));
-      w2 = Math.max(w2, vb0[2] * 0.08);
-      var h2 = Math.max(w2 * boxAr, vb0[3] * 0.08);
-      if (h2 > vb0[3] * 1.6) { h2 = vb0[3] * 1.6; w2 = h2 / boxAr; }
-      vb = [cxm - w2 / 2, cym - h2 / 2, w2, h2];
+      var boxAr = (svg.clientHeight || cont.clientHeight || 1) /
+        (svg.clientWidth || cont.clientWidth || 1);
+      vb = mobileFrame(vb0, boxAr, rendered.L.pos);
     }
+    sizeFull();
     setvb();
     var clampTimer = null, pinch0 = null;
     function doZoom(f, mxp, myp) {
@@ -582,45 +611,76 @@
       else fit();
     });
     var st = null;
+    var pointers = new Map();
+    function pointerPosition(e) {
+      return { id: e.pointerId, x: e.clientX, y: e.clientY };
+    }
+    function startPinch() {
+      var pts = Array.from(pointers.values());
+      if (pts.length < 2) return;
+      var a = pts[0], b = pts[1], p = svg.getBoundingClientRect();
+      pinch0 = {
+        d: Math.hypot(a.x - b.x, a.y - b.y) || 1,
+        vb: vb.slice(),
+        mx: (a.x + b.x) / 2 - p.left,
+        my: (a.y + b.y) / 2 - p.top
+      };
+      st = null;                         // a two-finger gesture is not a drag
+    }
     svg.addEventListener("pointerdown", function (e) {
-      if (e.isPrimary === false || (pinch0 && e.pointerId !== pinch0.id)) return;
-      st = { x: e.clientX, y: e.clientY, vx: vb[0], vy: vb[1] };
+      var target = e.target;
+      var onLink = target && target.closest ? target.closest("a") :
+        target && target.parentElement && target.parentElement.closest("a");
+      // Capturing a pointer on an anchor retargets its click to the SVG and
+      // breaks navigation.  Only capture the canvas/drag layer itself.
+      if (onLink && pointers.size === 0) return;
+      if (pointers.size >= 2) return;
+      pointers.set(e.pointerId, pointerPosition(e));
       try { svg.setPointerCapture(e.pointerId); } catch (err) {}
+      if (pointers.size === 1) {
+        st = { pid: e.pointerId, x: e.clientX, y: e.clientY, vx: vb[0], vy: vb[1] };
+      } else if (pointers.size === 2) {
+        startPinch();
+      }
     });
     svg.addEventListener("pointermove", function (e) {
-      if (!st || e.pointerId !== undefined && st.pid !== undefined && false) return;
-      if (!st) return;
-      if (Math.abs(e.clientX - st.x) + Math.abs(e.clientY - st.y) < 2) return;
-      var r = svg.getBoundingClientRect();
-      vb[0] = st.vx - (e.clientX - st.x) / r.width * vb[2];
-      vb[1] = st.vy - (e.clientY - st.y) / r.height * vb[3];
-      clampBox(); setvb();
-    });
-    svg.addEventListener("pointerup", function () { st = null; });
-    svg.addEventListener("pointercancel", function () { st = null; });
-    svg.addEventListener("pointermove", function (e) {
-      if (pinch0 && e.pointerId !== pinch0.id) {
+      var pt = pointers.get(e.pointerId);
+      if (!pt) return;
+      pt.x = e.clientX; pt.y = e.clientY;
+      if (pinch0 && pointers.size >= 2) {
+        var pts = Array.from(pointers.values()), a = pts[0], b = pts[1];
         var p = svg.getBoundingClientRect();
-        var ar = (p.width || 1) / (p.height || 1);
-        var d = Math.hypot(e.clientX - pinch0.x, e.clientY - pinch0.y) / Math.hypot(p.width, p.height) || 1;
-        var f = Math.pow(d / pinch0.d, -1.4);
+        var d = Math.hypot(a.x - b.x, a.y - b.y) || 1;
+        var f = Math.pow(pinch0.d / d, 1.4);
         if (f < 0.2 || f > 5) return;
+        var mx = (a.x + b.x) / 2 - p.left, my = (a.y + b.y) / 2 - p.top;
+        var graphX = pinch0.vb[0] + pinch0.mx / (p.width || 1) * pinch0.vb[2];
+        var graphY = pinch0.vb[1] + pinch0.my / (p.height || 1) * pinch0.vb[3];
         vb[2] = pinch0.vb[2] * f; vb[3] = pinch0.vb[3] * f;
-        vb[0] = pinch0.vb[0] + pinch0.vb[2] * 0.5 - vb[2] * (pinch0.mx / (p.width || 1));
-        vb[1] = pinch0.vb[1] + pinch0.vb[3] * 0.5 - vb[3] * (pinch0.my / (p.height || 1));
+        vb[0] = graphX - mx / (p.width || 1) * vb[2];
+        vb[1] = graphY - my / (p.height || 1) * vb[3];
+        clampBox(); setvb();
+      } else if (st && st.pid === e.pointerId && pointers.size === 1) {
+        if (Math.abs(e.clientX - st.x) + Math.abs(e.clientY - st.y) < 2) return;
+        var r = svg.getBoundingClientRect();
+        vb[0] = st.vx - (e.clientX - st.x) / r.width * vb[2];
+        vb[1] = st.vy - (e.clientY - st.y) / r.height * vb[3];
         clampBox(); setvb();
       }
     });
-    svg.addEventListener("pointerdown", function (e) {
-      if (e.isPrimary === false) return;
-      var p = svg.getBoundingClientRect();
-      pinch0 = { x: e.clientX, y: e.clientY, d: 1e9, vb: vb.slice(), mx: e.clientX - p.left, my: e.clientY - p.top, id: e.pointerId };
-      if (pinch0.d === 1e9) {
-        setTimeout(function () { if (pinch0 && pinch0.d === 1e9) pinch0.d = Math.hypot(e.clientX - pinch0.x, e.clientY - pinch0.y) || 1; }, 0);
+    function endPointer(e) {
+      pointers.delete(e.pointerId);
+      if (pinch0 && pointers.size < 2) pinch0 = null;
+      if (pointers.size === 1) {
+        var remaining = Array.from(pointers.values())[0];
+        st = { pid: remaining.id, x: remaining.x, y: remaining.y, vx: vb[0], vy: vb[1] };
+      } else {
+        st = null;
       }
-    }, true);
-    svg.addEventListener("pointerup", function () { pinch0 = null; }, true);
-    window.addEventListener("resize", function () { clampBox(); setvb(); });
+    }
+    svg.addEventListener("pointerup", endPointer);
+    svg.addEventListener("pointercancel", endPointer);
+    window.addEventListener("resize", function () { sizeFull(); clampBox(); setvb(); });
     if (document.querySelectorAll("#gsvg").length <= 1) {
       document.addEventListener("keydown", function (e) {
         if (/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName)) return;
@@ -683,6 +743,7 @@
   if (typeof module !== "undefined" && module.exports) {
     module.exports = { layout: layout, tierFor: tierFor, segsCross: segsCross, lbl: lbl,
                        stemOf: stemOf, colourFor: colourFor, buildSvg: buildSvg,
+                       fontSizeForViewBox: fontSizeForViewBox, mobileFrame: mobileFrame,
                        GRAPH_COLORS: GRAPH_COLORS };
   }
 })();
